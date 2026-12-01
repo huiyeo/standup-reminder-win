@@ -1,26 +1,41 @@
 name: CI
 
+# Note: This repository uses Git's SHA-256 object format (extensions.objectformat=sha256).
+# Keep actions/checkout at v7+ so GitHub Actions initializes/fetches SHA-256 refs properly.
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
     name: Static Checks & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
+
+      - name: Verify Go module integrity
+        run: go mod verify
 
       - name: Check gofmt formatting
         run: |
@@ -34,19 +49,18 @@ jobs:
       - name: Run go vet (cross-platform packages)
         run: go vet ./internal/config/... ./internal/engine/...
 
-      - name: Run go vet (Windows target)
+      - name: Run go vet (Windows amd64 & arm64)
         env:
           GOOS: windows
-          GOARCH: amd64
-        run: go vet ./...
+        run: |
+          GOARCH=amd64 go vet ./...
+          GOARCH=arm64 go vet ./...
 
       - name: Run unit tests
         run: go test -race -v ./internal/config/... ./internal/engine/...
 
-      - name: Verify Windows builds (amd64 & arm64)
-        env:
-          GOOS: windows
-          CGO_ENABLED: "0"
+      - name: Verify builds (host + Windows amd64 & arm64)
         run: |
-          GOARCH=amd64 go build ./...
-          GOARCH=arm64 go build ./...
+          go build ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...

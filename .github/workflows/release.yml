@@ -1,5 +1,8 @@
 name: Release
 
+# Note: This repository uses Git's SHA-256 object format (extensions.objectformat=sha256).
+# Keep actions/checkout at v7+ so GitHub Actions initializes/fetches SHA-256 refs properly.
+
 on:
   push:
     tags:
@@ -7,47 +10,86 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v0.1.0)"
+        description: "New SemVer release tag to create from main (e.g. v1.1.0 or v1.1.0-rc.1)"
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build & Publish Windows Release
+  build:
+    name: Verify & Build Windows Binaries
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
 
-      - name: Determine release tag
+      - name: Validate release tag & trigger constraints
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "ERROR: Manual releases must be dispatched from 'main' (got: $GITHUB_REF)."
+              exit 1
+            fi
             TAG="$INPUT_TAG"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "ERROR: Tag '${TAG}' already exists. Releases are immutable; bump the version instead."
+              exit 1
+            fi
           else
-            TAG="${GITHUB_REF_NAME}"
+            TAG="$GITHUB_REF_NAME"
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid tag format: $TAG (expected SemVer like v1.0.0)"
+
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "ERROR: Invalid SemVer tag '${TAG}' (expected e.g. v1.0.0 or v1.1.0-rc.1)."
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
 
-      - name: Run release gate checks (vet & tests)
+      - name: Run release gate checks (mod, gofmt, vet & tests)
         run: |
+          go mod verify
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
           go vet ./internal/config/... ./internal/engine/...
           GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=arm64 go vet ./...
           go test -race -v ./internal/config/... ./internal/engine/...
+          go build ./...
 
       - name: Build Windows binaries
         env:
@@ -62,23 +104,55 @@ jobs:
           (cd dist && sha256sum StandUpReminder.exe StandUpReminder-windows-arm64.exe > SHA256SUMS.txt)
           ls -lh dist/
 
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish Immutable GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Verify artifact checksums
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/StandUpReminder.exe \
-              dist/StandUpReminder-windows-arm64.exe \
-              dist/SHA256SUMS.txt \
-              --clobber
-          else
-            gh release create "$TAG" \
-              dist/StandUpReminder.exe \
-              dist/StandUpReminder-windows-arm64.exe \
-              dist/SHA256SUMS.txt \
-              --target "${GITHUB_SHA}" \
-              --title "StandUpReminder ${TAG}" \
-              --generate-notes
+            echo "ERROR: Release '${TAG}' already exists. Releases are immutable; bump the version instead."
+            exit 1
           fi
+
+          args=(
+            "$TAG"
+            dist/StandUpReminder.exe
+            dist/StandUpReminder-windows-arm64.exe
+            dist/SHA256SUMS.txt
+            --target "$GITHUB_SHA"
+            --title "StandUpReminder ${TAG}"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "${args[@]}"

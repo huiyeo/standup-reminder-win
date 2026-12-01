@@ -3,18 +3,25 @@
 package platform
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"os/exec"
+	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf16"
 
 	"standup-reminder/internal/config"
+	"standup-reminder/internal/logging"
 )
 
-const createNoWindow = 0x08000000
+const (
+	createNoWindow    = 0x08000000
+	powerShellTimeout = 15 * time.Second
+)
 
 // encodePowerShellUTF16LE encodes a PowerShell script as Base64 UTF-16LE for -EncodedCommand,
 // avoiding all shell-escaping and codepage (GBK/UTF-8) issues with Chinese characters.
@@ -27,9 +34,19 @@ func encodePowerShellUTF16LE(script string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-func runHiddenPowerShell(script string) {
+func runHiddenPowerShell(logger *logging.Logger, actionName, script string) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Errorf("powershell(%s) panic: %v\n%s", actionName, r, debug.Stack())
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), powerShellTimeout)
+	defer cancel()
+
 	encoded := encodePowerShellUTF16LE(script)
-	cmd := exec.Command(
+	cmd := exec.CommandContext(
+		ctx,
 		"powershell.exe",
 		"-NoProfile",
 		"-NonInteractive",
@@ -41,15 +58,23 @@ func runHiddenPowerShell(script string) {
 		HideWindow:    true,
 		CreationFlags: createNoWindow,
 	}
-	_ = cmd.Run()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		trimmed := strings.TrimSpace(string(out))
+		if trimmed != "" {
+			logger.Errorf("powershell(%s) failed: %v (output: %s)", actionName, err, trimmed)
+		} else {
+			logger.Errorf("powershell(%s) failed: %v", actionName, err)
+		}
+	}
 }
 
 // EnsureStartMenuShortcut creates a Start Menu .lnk with our AppUserModelID if needed
 // (standard Microsoft requirement for Win32 desktop Toast notifications on Windows 10/11).
-func EnsureStartMenuShortcut(exePath string) {
+func EnsureStartMenuShortcut(exePath string, logger *logging.Logger) {
 	escapedExe := strings.ReplaceAll(exePath, "'", "''")
 	script := fmt.Sprintf(`
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\%s.lnk'
 $shell = New-Object -ComObject WScript.Shell
 $sc = $shell.CreateShortcut($shortcutPath)
@@ -57,7 +82,7 @@ $sc.TargetPath = '%s'
 $sc.Description = '%s'
 $sc.Save()
 `, appDisplayName, escapedExe, appDisplayName)
-	go runHiddenPowerShell(script)
+	go runHiddenPowerShell(logger, "shortcut", script)
 }
 
 func escapeXML(s string) string {
@@ -78,10 +103,10 @@ func audioTag(soundEnabled bool) string {
 	return `<audio src="ms-winsoundevent:Notification.Default" />`
 }
 
-func showToastXML(toastXML string) {
+func showToastXML(logger *logging.Logger, toastXML string) {
 	escapedXML := strings.ReplaceAll(toastXML, "'", "''")
 	script := fmt.Sprintf(`
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
@@ -90,12 +115,12 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('%s')
 $notifier.Show($toast)
 `, escapedXML, appUserModelID)
-	go runHiddenPowerShell(script)
+	go runHiddenPowerShell(logger, "toast", script)
 }
 
 // ShowStandUpToast displays a native Windows Toast notification with action buttons
 // (Start Stand, Snooze, Skip) routed back via the standup-reminder:// protocol.
-func ShowStandUpToast(cfg config.Config, isNag bool) {
+func ShowStandUpToast(cfg config.Config, isNag bool, logger *logging.Logger) {
 	title := "久坐提醒 · 该站起来活动了"
 	body := fmt.Sprintf("你已经连续坐了 %d 分钟，建议起身站立 %d 分钟放松一下。", cfg.SitMinutes, cfg.StandMinutes)
 	if isNag {
@@ -112,11 +137,11 @@ func ShowStandUpToast(cfg config.Config, isNag bool) {
 		protocolScheme,
 		audioTag(cfg.SoundEnabled),
 	)
-	showToastXML(toastXML)
+	showToastXML(logger, toastXML)
 }
 
 // ShowStandCompleteToast notifies the user that the 5-minute standing session is complete.
-func ShowStandCompleteToast(cfg config.Config) {
+func ShowStandCompleteToast(cfg config.Config, logger *logging.Logger) {
 	title := "站立完成 · 可以坐下了"
 	body := fmt.Sprintf("已顺利站立 %d 分钟！新一轮 %d 分钟久坐计时已自动开始。", cfg.StandMinutes, cfg.SitMinutes)
 	toastXML := fmt.Sprintf(
@@ -125,5 +150,5 @@ func ShowStandCompleteToast(cfg config.Config) {
 		escapeXML(body),
 		audioTag(cfg.SoundEnabled),
 	)
-	showToastXML(toastXML)
+	showToastXML(logger, toastXML)
 }

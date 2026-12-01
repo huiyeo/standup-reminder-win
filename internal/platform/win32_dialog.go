@@ -4,6 +4,7 @@ package platform
 
 import (
 	"fmt"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,7 +32,15 @@ type intervalDialogState struct {
 var activeDlg *intervalDialogState
 var dlgClassRegistered bool
 
-func dlgWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+func dlgWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			if globalApp != nil {
+				globalApp.logger.Errorf("panic in dlgWndProc(msg=0x%x): %v\n%s", message, r, debug.Stack())
+			}
+			ret = 0
+		}
+	}()
 	switch message {
 	case wmCommand:
 		id := loword(wParam)
@@ -72,7 +81,7 @@ func dlgWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		procDestroyWindow.Call(hwnd)
 		return 0
 	}
-	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	ret, _, _ = procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
 	return ret
 }
 
@@ -89,6 +98,12 @@ func setControlFont(hwnd, font uintptr) {
 // ShowCustomIntervalDialog opens a lightweight native Win32 dialog to customize
 // sitting interval and standing duration in minutes.
 func ShowCustomIntervalDialog(parentHwnd uintptr, curSit, curStand int) (int, int, bool) {
+	if activeDlg != nil {
+		if activeDlg.hwnd != 0 {
+			procSetForegroundWindow.Call(activeDlg.hwnd)
+		}
+		return curSit, curStand, false
+	}
 	hInst := getModuleHandle()
 	if !dlgClassRegistered {
 		wc := wndClassExW{

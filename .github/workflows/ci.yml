@@ -47,7 +47,7 @@ jobs:
           fi
 
       - name: Run go vet (cross-platform packages)
-        run: go vet ./internal/config/... ./internal/engine/...
+        run: go vet ./internal/config/... ./internal/engine/... ./internal/logging/...
 
       - name: Run go vet (Windows amd64 & arm64)
         env:
@@ -57,7 +57,7 @@ jobs:
           GOARCH=arm64 go vet ./...
 
       - name: Run unit tests
-        run: go test -race -v ./internal/config/... ./internal/engine/...
+        run: go test -race -v ./internal/config/... ./internal/engine/... ./internal/logging/...
 
       - name: Verify builds (host + Windows amd64 & arm64)
         run: |

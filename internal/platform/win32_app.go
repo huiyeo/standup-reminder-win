@@ -5,12 +5,15 @@ package platform
 import (
 	"fmt"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"standup-reminder/internal/config"
 	"standup-reminder/internal/engine"
+	"standup-reminder/internal/logging"
 )
 
 const (
@@ -31,6 +34,7 @@ const (
 	cmdToggleSound     = 1020
 	cmdToggleAutoStart = 1021
 	cmdOpenConfig      = 1022
+	cmdOpenLog         = 1023
 	cmdExit            = 1099
 )
 
@@ -38,6 +42,8 @@ type trayApp struct {
 	hwnd              uintptr
 	exePath           string
 	cfgPath           string
+	logPath           string
+	logger            *logging.Logger
 	cfg               config.Config
 	cfgModTime        time.Time
 	eng               *engine.Engine
@@ -49,40 +55,75 @@ type trayApp struct {
 	iconPaused   uintptr
 	lastIcon     uintptr
 	lastTip      string
+	lastState    engine.State
+
+	menuOpen   bool
+	dialogOpen bool
 }
 
 var globalApp *trayApp
 
 // Run starts the single-instance Windows tray application and blocks until exit.
-func Run(cfgPath string) error {
-	exePath, err := os.Executable()
-	if err != nil {
-		return err
-	}
+func Run(cfgPath string) (retErr error) {
+	// Win32 GUI windows and GetMessageW have strict OS thread affinity.
+	// Without LockOSThread, Go's scheduler can migrate this goroutine to another
+	// OS thread after CreateWindowExW, permanently freezing the tray & timer loop.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
+	// Acquire single-instance mutex before opening app.log so a second launched
+	// instance never contends with the primary instance's log file on Windows.
 	mutex, ok := AcquireSingleInstance()
 	if !ok {
 		return nil
 	}
 	defer procCloseHandle.Call(mutex)
 
-	cfg, _ := config.Load(cfgPath)
+	logPath := logging.DefaultLogPath(cfgPath)
+	logger, _ := logging.Open(logPath, logging.DefaultMaxBytes)
+	defer logger.Close()
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Errorf("fatal panic in Run: %v\n%s", r, debug.Stack())
+			retErr = fmt.Errorf("panic: %v", r)
+		}
+	}()
+
+	exePath, err := os.Executable()
+	if err != nil {
+		logger.Errorf("os.Executable failed: %v", err)
+		return err
+	}
+	logger.Infof("starting StandUpReminder (exe=%s, cfg=%s)", exePath, cfgPath)
+
+	cfg, cfgErr := config.Load(cfgPath)
+	if cfgErr != nil {
+		logger.Errorf("config.Load(%s) failed (using defaults): %v", cfgPath, cfgErr)
+	}
 	var modTime time.Time
 	if fi, err := os.Stat(cfgPath); err == nil {
 		modTime = fi.ModTime()
 	}
 
 	// Register HKCU protocol handler, AppUserModelID, and Start Menu shortcut (no admin needed)
-	_ = RegisterProtocolHandler(exePath)
-	_ = RegisterAppUserModelID()
-	EnsureStartMenuShortcut(exePath)
+	if err := RegisterProtocolHandler(exePath); err != nil {
+		logger.Errorf("RegisterProtocolHandler failed: %v", err)
+	}
+	if err := RegisterAppUserModelID(); err != nil {
+		logger.Errorf("RegisterAppUserModelID failed: %v", err)
+	}
+	EnsureStartMenuShortcut(exePath, logger)
 
+	eng := engine.New(cfg, time.Now())
 	app := &trayApp{
 		exePath:      exePath,
 		cfgPath:      cfgPath,
+		logPath:      logPath,
+		logger:       logger,
 		cfg:          cfg,
 		cfgModTime:   modTime,
-		eng:          engine.New(cfg, time.Now()),
+		eng:          eng,
+		lastState:    eng.Snapshot().State,
 		iconSitting:  createStatusIcon(16, 185, 129),  // Teal
 		iconWaiting:  createStatusIcon(245, 158, 11),  // Amber
 		iconStanding: createStatusIcon(59, 130, 246),  // Blue
@@ -99,6 +140,7 @@ func Run(cfgPath string) error {
 		ClassName: utf16Ptr(windowClassName),
 	}
 	if atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
+		logger.Errorf("RegisterClassExW failed: %v", err)
 		return fmt.Errorf("RegisterClassExW failed: %v", err)
 	}
 
@@ -111,9 +153,11 @@ func Run(cfgPath string) error {
 		0, 0, hInst, 0,
 	)
 	if hwnd == 0 {
+		logger.Errorf("CreateWindowExW failed: %v", err)
 		return fmt.Errorf("CreateWindowExW failed: %v", err)
 	}
 	app.hwnd = hwnd
+	logger.Infof("message window created (hwnd=0x%x)", hwnd)
 
 	tbMsg, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(utf16Ptr("TaskbarCreated"))))
 	app.taskbarCreatedMsg = uint32(tbMsg)
@@ -125,23 +169,38 @@ func Run(cfgPath string) error {
 	defer app.removeTrayIcon()
 
 	// 1-second heartbeat timer
-	procSetTimer.Call(hwnd, timerID, 1000, 0)
+	if tid, _, err := procSetTimer.Call(hwnd, timerID, 1000, 0); tid == 0 {
+		logger.Errorf("SetTimer failed: %v", err)
+	}
 	defer procKillTimer.Call(hwnd, timerID)
 
+	logger.Infof("entering Win32 message loop (sit=%dm, stand=%dm)", cfg.SitMinutes, cfg.StandMinutes)
 	var m msg
 	for {
-		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		r, _, err := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(r) <= 0 {
+			if int32(r) < 0 {
+				logger.Errorf("GetMessageW returned -1: %v", err)
+			}
 			break
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
+	logger.Infof("message loop exited cleanly")
 	return nil
 }
 
-func appWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+func appWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (ret uintptr) {
 	app := globalApp
+	defer func() {
+		if r := recover(); r != nil {
+			if app != nil {
+				app.logger.Errorf("panic in appWndProc(msg=0x%x): %v\n%s", message, r, debug.Stack())
+			}
+			ret = 0
+		}
+	}()
 	if app != nil && app.taskbarCreatedMsg != 0 && message == app.taskbarCreatedMsg {
 		app.addTrayIcon()
 		return 0
@@ -201,7 +260,7 @@ func appWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	}
 
-	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	ret, _, _ = procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
 	return ret
 }
 
@@ -230,14 +289,17 @@ func (a *trayApp) maybeReloadConfig() {
 func (a *trayApp) handleEvent(ev engine.Event) {
 	switch ev.Type {
 	case engine.EventNotifyStandUp:
-		ShowStandUpToast(a.cfg, ev.IsNag)
+		a.logger.Infof("event: notify stand up (isNag=%v)", ev.IsNag)
+		ShowStandUpToast(a.cfg, ev.IsNag, a.logger)
 	case engine.EventNotifyStandComplete:
-		ShowStandCompleteToast(a.cfg)
+		a.logger.Infof("event: notify stand complete")
+		ShowStandCompleteToast(a.cfg, a.logger)
 	}
 }
 
 func (a *trayApp) handleIPCActionCode(code uintptr) {
 	now := time.Now()
+	a.logger.Infof("ipc action received: code=%d", code)
 	switch code {
 	case ipcActionStart:
 		a.eng.StartStand(now)
@@ -276,13 +338,21 @@ func (a *trayApp) addTrayIcon() {
 	nid.HIcon = icon
 	copyUTF16(nid.SzTip[:], tip)
 
-	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	if ok, _, err := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); ok == 0 {
+		a.logger.Errorf("Shell_NotifyIconW(NIM_ADD) failed: %v", err)
+	} else {
+		a.logger.Infof("tray icon added (tip=%q)", tip)
+	}
 	a.lastIcon = icon
 	a.lastTip = tip
 }
 
 func (a *trayApp) syncTray(force bool) {
 	snap := a.eng.Snapshot()
+	if snap.State != a.lastState {
+		a.logger.Infof("state transition: %s -> %s (tip=%q)", a.lastState, snap.State, snap.TooltipText())
+		a.lastState = snap.State
+	}
 	icon := a.iconForState(snap.State)
 	tip := snap.TooltipText()
 	if !force && icon == a.lastIcon && tip == a.lastTip {
@@ -339,6 +409,25 @@ func appendMenuItem(menu uintptr, flags uintptr, id uintptr, text string) {
 }
 
 func (a *trayApp) showContextMenu() {
+	if a.dialogOpen {
+		if activeDlg != nil && activeDlg.hwnd != 0 {
+			procSetForegroundWindow.Call(activeDlg.hwnd)
+		}
+		return
+	}
+	if a.menuOpen {
+		return
+	}
+	cmd := a.trackContextMenu()
+	if cmd != 0 {
+		a.handleMenuCommand(cmd)
+	}
+}
+
+func (a *trayApp) trackContextMenu() uintptr {
+	a.menuOpen = true
+	defer func() { a.menuOpen = false }()
+
 	snap := a.eng.Snapshot()
 	menu, _, _ := procCreatePopupMenu.Call()
 	defer procDestroyMenu.Call(menu)
@@ -402,6 +491,7 @@ func (a *trayApp) showContextMenu() {
 	appendMenuItem(menu, autoFlags, cmdToggleAutoStart, "开机自启")
 
 	appendMenuItem(menu, mfString, cmdOpenConfig, "打开配置文件")
+	appendMenuItem(menu, mfString, cmdOpenLog, "打开日志文件")
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdExit, "退出")
 
@@ -419,10 +509,7 @@ func (a *trayApp) showContextMenu() {
 		0,
 	)
 	procPostMessageW.Call(a.hwnd, 0, 0, 0)
-
-	if cmd != 0 {
-		a.handleMenuCommand(cmd)
-	}
+	return cmd
 }
 
 func (a *trayApp) handleMenuCommand(cmd uintptr) {
@@ -467,6 +554,11 @@ func (a *trayApp) handleMenuCommand(cmd uintptr) {
 		cfg.SitMinutes = 90
 		a.saveConfig(cfg)
 	case cmdCustomInterval:
+		if a.dialogOpen {
+			return
+		}
+		a.dialogOpen = true
+		defer func() { a.dialogOpen = false }()
 		sit, stand, ok := ShowCustomIntervalDialog(a.hwnd, a.cfg.SitMinutes, a.cfg.StandMinutes)
 		if ok {
 			cfg := a.cfg
@@ -479,10 +571,19 @@ func (a *trayApp) handleMenuCommand(cmd uintptr) {
 		cfg.SoundEnabled = !cfg.SoundEnabled
 		a.saveConfig(cfg)
 	case cmdToggleAutoStart:
-		_ = SetAutoStart(a.exePath, !IsAutoStartEnabled())
+		if err := SetAutoStart(a.exePath, !IsAutoStartEnabled()); err != nil {
+			a.logger.Errorf("SetAutoStart failed: %v", err)
+		}
 	case cmdOpenConfig:
-		OpenFileWithDefaultApp(a.cfgPath)
+		if err := OpenFileWithDefaultApp(a.cfgPath); err != nil {
+			a.logger.Errorf("OpenFileWithDefaultApp(config) failed: %v", err)
+		}
+	case cmdOpenLog:
+		if err := OpenFileWithDefaultApp(a.logPath); err != nil {
+			a.logger.Errorf("OpenFileWithDefaultApp(log) failed: %v", err)
+		}
 	case cmdExit:
+		a.logger.Infof("exit requested from tray menu")
 		procDestroyWindow.Call(a.hwnd)
 	}
 }

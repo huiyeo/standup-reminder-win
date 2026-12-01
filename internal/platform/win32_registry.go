@@ -122,11 +122,12 @@ func RegisterAppUserModelID() error {
 	return regSetString(key, "DisplayName", appDisplayName)
 }
 
-// OpenFileWithDefaultApp opens a local file (e.g. config.json) with Windows' default editor.
-func OpenFileWithDefaultApp(path string) {
+// OpenFileWithDefaultApp opens a local file (e.g. config.json or app.log) with
+// Windows' default editor, falling back to notepad.exe if no file association exists.
+func OpenFileWithDefaultApp(path string) error {
 	verb, _ := syscall.UTF16PtrFromString("open")
 	file, _ := syscall.UTF16PtrFromString(path)
-	procShellExecuteW.Call(
+	r, _, _ := procShellExecuteW.Call(
 		0,
 		uintptr(unsafe.Pointer(verb)),
 		uintptr(unsafe.Pointer(file)),
@@ -134,4 +135,21 @@ func OpenFileWithDefaultApp(path string) {
 		0,
 		swShow,
 	)
+	if r > 32 {
+		return nil
+	}
+	notepad, _ := syscall.UTF16PtrFromString("notepad.exe")
+	params, _ := syscall.UTF16PtrFromString(fmt.Sprintf(`"%s"`, path))
+	r2, _, _ := procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(notepad)),
+		uintptr(unsafe.Pointer(params)),
+		0,
+		swShow,
+	)
+	if r2 <= 32 {
+		return fmt.Errorf("ShellExecuteW(%s) failed: default=%d, notepad=%d", path, r, r2)
+	}
+	return nil
 }

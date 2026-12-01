@@ -1,35 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "[pre-commit] Running static analysis checks..."
-
-# 1. Check formatting on staged Go files (null-delimited to avoid word-splitting)
-unformatted=$(git diff --cached --name-only --diff-filter=ACM -z -- '*.go' | xargs -0 -r gofmt -l)
-if [ -n "$unformatted" ]; then
-  echo "[pre-commit] ERROR: The following Go files are not formatted with gofmt:"
-  echo "$unformatted"
-  echo "Run 'gofmt -w .' and re-stage your files."
-  exit 1
-fi
-
-# 2. Static syntax & semantic checks (host + Windows amd64/arm64 targets)
-echo "[pre-commit] Verifying Go module..."
-go mod verify
-
-echo "[pre-commit] Running go vet (cross-platform packages)..."
-go vet ./internal/config/... ./internal/engine/... ./internal/logging/...
-
-echo "[pre-commit] Running go vet (Windows amd64 & arm64 targets)..."
-GOOS=windows GOARCH=amd64 go vet ./...
-GOOS=windows GOARCH=arm64 go vet ./...
-
-# 3. Verify Windows target compiles cleanly
-echo "[pre-commit] Verifying Windows build..."
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...
-
-# 4. Run core unit tests
-echo "[pre-commit] Running core unit tests..."
-go test ./internal/config/... ./internal/engine/... ./internal/logging/...
-
-echo "[pre-commit] All static checks and tests passed."
+exec ./scripts/verify.sh --staged

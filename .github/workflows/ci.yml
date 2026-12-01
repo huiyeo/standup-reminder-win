@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Static Checks & Tests
+    name: Static Checks & Cross-Platform Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -34,33 +34,47 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Verify Go module integrity
-        run: go mod verify
+      - name: Run shared verification suite
+        run: ./scripts/verify.sh
 
-      - name: Check gofmt formatting
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "Unformatted Go files:"
-            echo "$unformatted"
-            exit 1
-          fi
+  workflow-lint:
+    name: Lint GitHub Actions Workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Run go vet (cross-platform packages)
-        run: go vet ./internal/config/... ./internal/engine/... ./internal/logging/...
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
 
-      - name: Run go vet (Windows amd64 & arm64)
-        env:
-          GOOS: windows
-        run: |
-          GOARCH=amd64 go vet ./...
-          GOARCH=arm64 go vet ./...
+      - name: Run actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-      - name: Run unit tests
-        run: go test -race -v ./internal/config/... ./internal/engine/... ./internal/logging/...
+  windows-tests:
+    name: Native Windows Platform Tests
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Verify builds (host + Windows amd64 & arm64)
-        run: |
-          go build ./...
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
-          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run Windows unit tests (including internal/platform)
+        run: go test -v ./...

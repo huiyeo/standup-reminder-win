@@ -76,20 +76,8 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Run release gate checks (mod, gofmt, vet & tests)
-        run: |
-          go mod verify
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "Unformatted Go files:"
-            echo "$unformatted"
-            exit 1
-          fi
-          go vet ./internal/config/... ./internal/engine/... ./internal/logging/...
-          GOOS=windows GOARCH=amd64 go vet ./...
-          GOOS=windows GOARCH=arm64 go vet ./...
-          go test -race -v ./internal/config/... ./internal/engine/... ./internal/logging/...
-          go build ./...
+      - name: Run release gate checks
+        run: ./scripts/verify.sh
 
       - name: Build Windows binaries
         env:

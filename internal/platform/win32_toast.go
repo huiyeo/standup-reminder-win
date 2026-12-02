@@ -120,12 +120,16 @@ $notifier.Show($toast)
 
 // ShowStandUpToast displays a native Windows Toast notification with action buttons
 // (Start Stand, Snooze, Skip) routed back via the standup-reminder:// protocol.
-func ShowStandUpToast(cfg config.Config, isNag bool, logger *logging.Logger) {
+func ShowStandUpToast(cfg config.Config, isNag bool, sittingElapsed time.Duration, logger *logging.Logger) {
+	sitMins := int(sittingElapsed.Minutes() + 0.5)
+	if sitMins <= 0 {
+		sitMins = cfg.SitMinutes
+	}
 	title := "久坐提醒 · 该站起来活动了"
-	body := fmt.Sprintf("你已经连续坐了 %d 分钟，建议起身站立 %d 分钟放松一下。", cfg.SitMinutes, cfg.StandMinutes)
+	body := fmt.Sprintf("你已经连续坐了 %d 分钟，建议起身站立 %d 分钟放松一下。", sitMins, cfg.StandMinutes)
 	if isNag {
 		title = "久坐提醒 · 还在座位上吗？"
-		body = fmt.Sprintf("你已超过 %d 分钟未起身，点击下方按钮开始 %d 分钟站立休息。", cfg.SitMinutes, cfg.StandMinutes)
+		body = fmt.Sprintf("你已超过 %d 分钟未起身，点击下方按钮开始 %d 分钟站立休息。", sitMins, cfg.StandMinutes)
 	}
 
 	toastXML := fmt.Sprintf(

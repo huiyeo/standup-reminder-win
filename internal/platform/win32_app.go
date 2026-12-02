@@ -289,8 +289,8 @@ func (a *trayApp) maybeReloadConfig() {
 func (a *trayApp) handleEvent(ev engine.Event) {
 	switch ev.Type {
 	case engine.EventNotifyStandUp:
-		a.logger.Infof("event: notify stand up (isNag=%v)", ev.IsNag)
-		ShowStandUpToast(a.cfg, ev.IsNag, a.logger)
+		a.logger.Infof("event: notify stand up (isNag=%v, sittingElapsed=%s)", ev.IsNag, ev.SittingElapsed)
+		ShowStandUpToast(a.cfg, ev.IsNag, ev.SittingElapsed, a.logger)
 	case engine.EventNotifyStandComplete:
 		a.logger.Infof("event: notify stand complete")
 		ShowStandCompleteToast(a.cfg, a.logger)

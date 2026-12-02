@@ -44,8 +44,9 @@ const (
 
 // Event describes an outgoing notification trigger from the engine.
 type Event struct {
-	Type  EventType
-	IsNag bool // true when re-reminding in StateWaitingForStand
+	Type           EventType
+	IsNag          bool          // true when re-reminding in StateWaitingForStand
+	SittingElapsed time.Duration // total sitting duration since last stand/reset
 }
 
 // Snapshot is a read-only view of the engine state for tray tooltips and menus.
@@ -94,15 +95,16 @@ func formatDurationCN(d time.Duration) string {
 
 // Engine implements the pure, deterministic sit-stand state machine.
 type Engine struct {
-	cfg          config.Config
-	state        State
-	remaining    time.Duration
-	nagElapsed   time.Duration
-	lastTick     time.Time
-	isAway       bool
-	awaySince    time.Time
-	softIdle     bool
-	restedByIdle bool
+	cfg            config.Config
+	state          State
+	remaining      time.Duration
+	sittingElapsed time.Duration
+	nagElapsed     time.Duration
+	lastTick       time.Time
+	isAway         bool
+	awaySince      time.Time
+	softIdle       bool
+	restedByIdle   bool
 }
 
 // New creates a new Engine initialized in StateSitting.
@@ -209,16 +211,18 @@ func (e *Engine) tickSitting(dt, idleDuration time.Duration) Event {
 		e.restedByIdle = false
 		e.softIdle = false
 		e.remaining = e.cfg.SitDuration()
+		e.sittingElapsed = 0
 		return Event{Type: EventNone}
 	}
 	e.softIdle = false
 
 	e.remaining -= dt
+	e.sittingElapsed += dt
 	if e.remaining <= 0 {
 		e.remaining = 0
 		e.state = StateWaitingForStand
 		e.nagElapsed = 0
-		return Event{Type: EventNotifyStandUp, IsNag: false}
+		return Event{Type: EventNotifyStandUp, IsNag: false, SittingElapsed: e.sittingElapsed}
 	}
 	return Event{Type: EventNone}
 }
@@ -231,6 +235,7 @@ func (e *Engine) tickWaitingForStand(dt, idleDuration time.Duration) Event {
 	if idleDuration >= standDur {
 		e.state = StateSitting
 		e.remaining = e.cfg.SitDuration()
+		e.sittingElapsed = 0
 		e.nagElapsed = 0
 		e.restedByIdle = true
 		e.softIdle = true
@@ -245,10 +250,11 @@ func (e *Engine) tickWaitingForStand(dt, idleDuration time.Duration) Event {
 
 	// User is actively using the PC and hasn't acknowledged the reminder.
 	e.softIdle = false
+	e.sittingElapsed += dt
 	e.nagElapsed += dt
 	if e.nagElapsed >= e.cfg.NagDuration() {
 		e.nagElapsed = 0
-		return Event{Type: EventNotifyStandUp, IsNag: true}
+		return Event{Type: EventNotifyStandUp, IsNag: true, SittingElapsed: e.sittingElapsed}
 	}
 	return Event{Type: EventNone}
 }
@@ -261,6 +267,7 @@ func (e *Engine) tickStanding(dt time.Duration) Event {
 	if e.remaining <= 0 {
 		e.state = StateSitting
 		e.remaining = e.cfg.SitDuration()
+		e.sittingElapsed = 0
 		return Event{Type: EventNotifyStandComplete}
 	}
 	return Event{Type: EventNone}
@@ -292,6 +299,7 @@ func (e *Engine) Skip(now time.Time) {
 	e.lastTick = now
 	e.state = StateSitting
 	e.remaining = e.cfg.SitDuration()
+	e.sittingElapsed = 0
 	e.nagElapsed = 0
 	e.softIdle = false
 	e.restedByIdle = false

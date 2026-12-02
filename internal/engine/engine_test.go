@@ -163,3 +163,44 @@ func TestSnoozeAndSkip(t *testing.T) {
 		t.Fatalf("expected 45m after skip, got %+v", eng.Snapshot())
 	}
 }
+
+func TestSittingElapsedAcrossSnoozeAndNag(t *testing.T) {
+	cfg := config.Default()
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	eng := New(cfg, now)
+
+	var lastEv Event
+	for i := 0; i < 45; i++ {
+		now = now.Add(time.Minute)
+		lastEv = eng.Tick(now, 0)
+	}
+	if lastEv.Type != EventNotifyStandUp || lastEv.IsNag || lastEv.SittingElapsed != 45*time.Minute {
+		t.Fatalf("expected 45m sitting elapsed on initial notify, got %+v", lastEv)
+	}
+
+	eng.Snooze(now)
+	for i := 0; i < 10; i++ {
+		now = now.Add(time.Minute)
+		lastEv = eng.Tick(now, 0)
+	}
+	if lastEv.Type != EventNotifyStandUp || lastEv.IsNag || lastEv.SittingElapsed != 55*time.Minute {
+		t.Fatalf("expected 55m sitting elapsed after 10m snooze, got %+v", lastEv)
+	}
+
+	for i := 0; i < 5; i++ {
+		now = now.Add(time.Minute)
+		lastEv = eng.Tick(now, 0)
+	}
+	if lastEv.Type != EventNotifyStandUp || !lastEv.IsNag || lastEv.SittingElapsed != 60*time.Minute {
+		t.Fatalf("expected 60m sitting elapsed on nag, got %+v", lastEv)
+	}
+
+	eng.Skip(now)
+	for i := 0; i < 45; i++ {
+		now = now.Add(time.Minute)
+		lastEv = eng.Tick(now, 0)
+	}
+	if lastEv.Type != EventNotifyStandUp || lastEv.IsNag || lastEv.SittingElapsed != 45*time.Minute {
+		t.Fatalf("expected 45m sitting elapsed after skip reset, got %+v", lastEv)
+	}
+}
